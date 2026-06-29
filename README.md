@@ -1,5 +1,6 @@
 # ML Inference Server
 
+[![Live API on Render](https://img.shields.io/badge/Live_API-Test_Here-blue?style=for-the-badge)](https://ml-inference-server.onrender.com/docs)
 A production-grade ML model inference API with dynamic request batching,
 Redis semantic caching, and Prometheus observability.
 
