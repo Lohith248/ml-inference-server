@@ -1,12 +1,13 @@
 """HuggingFace model loader and batch inference function.
 
 Uses distilbert-base-uncased-finetuned-sst-2-english for sentiment analysis.
+Supports both ONNX Runtime (production, low memory) and PyTorch (development).
 The model is loaded once at startup and shared across all requests.
 """
 
 import logging
+import os
 
-import torch
 from transformers import pipeline
 
 logger = logging.getLogger(__name__)
@@ -18,21 +19,44 @@ _is_loaded = False
 
 
 def load_model() -> None:
-    """Load the sentiment analysis pipeline. Called once at app startup."""
-    global _pipeline, _is_loaded
-    device = 0 if torch.cuda.is_available() else -1
-    device_name = "CUDA" if device == 0 else "CPU"
-    logger.info("Loading model '%s' on %s...", MODEL_NAME, device_name)
+    """Load the sentiment analysis pipeline. Called once at app startup.
 
-    _pipeline = pipeline(
-        "sentiment-analysis",
-        model=MODEL_NAME,
-        device=device,
-        truncation=True,
-        max_length=512,
-    )
+    Automatically selects ONNX Runtime if available (3-5x lower memory),
+    otherwise falls back to PyTorch.
+    """
+    global _pipeline, _is_loaded
+
+    try:
+        from optimum.onnxruntime import ORTModelForSequenceClassification
+
+        model = ORTModelForSequenceClassification.from_pretrained(
+            MODEL_NAME, export=True
+        )
+        _pipeline = pipeline(
+            "sentiment-analysis",
+            model=model,
+            tokenizer=MODEL_NAME,
+            truncation=True,
+            max_length=512,
+        )
+        logger.info("Model '%s' loaded with ONNX Runtime (optimized).", MODEL_NAME)
+    except ImportError:
+        import torch
+
+        device = 0 if torch.cuda.is_available() else -1
+        device_name = "CUDA" if device == 0 else "CPU"
+        logger.info("Loading model '%s' on %s (PyTorch fallback)...", MODEL_NAME, device_name)
+
+        _pipeline = pipeline(
+            "sentiment-analysis",
+            model=MODEL_NAME,
+            device=device,
+            truncation=True,
+            max_length=512,
+        )
+        logger.info("Model loaded successfully (PyTorch).")
+
     _is_loaded = True
-    logger.info("Model loaded successfully.")
 
 
 def is_loaded() -> bool:
@@ -55,7 +79,6 @@ def predict_batch(texts: list[str]) -> list[dict]:
     if _pipeline is None:
         raise RuntimeError("Model not loaded. Call load_model() first.")
 
-    with torch.no_grad():
-        results = _pipeline(texts, batch_size=len(texts))
+    results = _pipeline(texts, batch_size=len(texts))
 
     return results
