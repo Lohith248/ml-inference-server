@@ -1,0 +1,4 @@
+# Build-only dependencies (torch needed for ONNX export, not needed at runtime)
+torch==2.3.0
+optimum[onnxruntime]==1.19.0
+transformers==4.41.0

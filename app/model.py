@@ -1,17 +1,20 @@
-"""HuggingFace model loader and batch inference function.
+"""HuggingFace model loader — ONNX Runtime inference only.
 
-Uses distilbert-base-uncased-finetuned-sst-2-english for sentiment analysis.
-Supports both ONNX Runtime (production, low memory) and PyTorch (development).
-The model is loaded once at startup and shared across all requests.
+The ONNX model is pre-exported during the Docker build stage (no torch at
+runtime). At startup we load the .onnx weights directly via ORTModel, which
+keeps peak memory well under 200MB — safe for Render's 512MB free tier.
 """
 
 import logging
 import os
 
-from transformers import pipeline
+from transformers import AutoTokenizer, pipeline
 
 logger = logging.getLogger(__name__)
 
+# Path written by the Docker builder stage
+ONNX_MODEL_PATH = "/app/onnx_model"
+# Fallback model name (used in local dev without Docker)
 MODEL_NAME = "distilbert-base-uncased-finetuned-sst-2-english"
 
 _pipeline = None
@@ -19,47 +22,38 @@ _is_loaded = False
 
 
 def load_model() -> None:
-    """Load the sentiment analysis pipeline. Called once at app startup.
+    """Load the sentiment pipeline from the pre-exported ONNX model.
 
-    Automatically selects ONNX Runtime if available (3-5x lower memory),
-    otherwise falls back to PyTorch.
+    Prefers /app/onnx_model (Docker image) and falls back to downloading
+    the ONNX model on the fly when running outside Docker (local dev).
+    Called once at app startup via FastAPI lifespan.
     """
     global _pipeline, _is_loaded
 
-    try:
-        from optimum.onnxruntime import ORTModelForSequenceClassification
+    from optimum.onnxruntime import ORTModelForSequenceClassification
 
-        model_path = "/app/onnx_model" if os.path.exists("/app/onnx_model") else MODEL_NAME
-        export_flag = not os.path.exists("/app/onnx_model")
+    if os.path.exists(ONNX_MODEL_PATH):
+        model_path = ONNX_MODEL_PATH
+        export = False
+        logger.info("Loading pre-exported ONNX model from %s", model_path)
+    else:
+        # Local dev fallback — export on the fly (requires torch)
+        model_path = MODEL_NAME
+        export = True
+        logger.info("ONNX model not found locally, exporting from HuggingFace (dev mode)")
 
-        model = ORTModelForSequenceClassification.from_pretrained(
-            model_path, export=export_flag
-        )
-        _pipeline = pipeline(
-            "sentiment-analysis",
-            model=model,
-            tokenizer=model_path,
-            truncation=True,
-            max_length=512,
-        )
-        logger.info("Model '%s' loaded with ONNX Runtime (optimized).", MODEL_NAME)
-    except ImportError:
-        import torch
+    model = ORTModelForSequenceClassification.from_pretrained(model_path, export=export)
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
 
-        device = 0 if torch.cuda.is_available() else -1
-        device_name = "CUDA" if device == 0 else "CPU"
-        logger.info("Loading model '%s' on %s (PyTorch fallback)...", MODEL_NAME, device_name)
-
-        _pipeline = pipeline(
-            "sentiment-analysis",
-            model=MODEL_NAME,
-            device=device,
-            truncation=True,
-            max_length=512,
-        )
-        logger.info("Model loaded successfully (PyTorch).")
-
+    _pipeline = pipeline(
+        "sentiment-analysis",
+        model=model,
+        tokenizer=tokenizer,
+        truncation=True,
+        max_length=512,
+    )
     _is_loaded = True
+    logger.info("Model loaded successfully via ONNX Runtime.")
 
 
 def is_loaded() -> bool:
@@ -83,5 +77,4 @@ def predict_batch(texts: list[str]) -> list[dict]:
         raise RuntimeError("Model not loaded. Call load_model() first.")
 
     results = _pipeline(texts, batch_size=len(texts))
-
     return results
