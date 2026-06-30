@@ -29,13 +29,16 @@ def load_model() -> None:
     try:
         from optimum.onnxruntime import ORTModelForSequenceClassification
 
+        model_path = "/app/onnx_model" if os.path.exists("/app/onnx_model") else MODEL_NAME
+        export_flag = not os.path.exists("/app/onnx_model")
+
         model = ORTModelForSequenceClassification.from_pretrained(
-            MODEL_NAME, export=True
+            model_path, export=export_flag
         )
         _pipeline = pipeline(
             "sentiment-analysis",
             model=model,
-            tokenizer=MODEL_NAME,
+            tokenizer=model_path,
             truncation=True,
             max_length=512,
         )
