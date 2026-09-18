@@ -1,59 +1,51 @@
-"""HuggingFace model loader — ONNX Runtime inference only.
+"""ONNX Runtime model loader — no torch, no transformers at runtime.
 
-The ONNX model is pre-exported during the Docker build stage (no torch at
-runtime). At startup we load the .onnx weights directly via ORTModel, which
-keeps peak memory well under 200MB — safe for Render's 512MB free tier.
+The ONNX model is exported once (scripts/export_onnx.py, also run in the
+Docker builder stage). At startup we load model.onnx + tokenizer.json with
+plain onnxruntime + tokenizers, which keeps the runtime image small.
 """
 
+import json
 import logging
 import os
 
-from transformers import AutoTokenizer, pipeline
+import numpy as np
+import onnxruntime as ort
+from tokenizers import Tokenizer
 
 logger = logging.getLogger(__name__)
 
-# Path written by the Docker builder stage
-ONNX_MODEL_PATH = "/app/onnx_model"
-# Fallback model name (used in local dev without Docker)
-MODEL_NAME = "distilbert-base-uncased-finetuned-sst-2-english"
+# Written by scripts/export_onnx.py (Dockerfile WORKDIR is /app → /app/onnx_model)
+MODEL_DIR = os.getenv("MODEL_DIR", "onnx_model")
 
-_pipeline = None
+_session: ort.InferenceSession | None = None
+_tokenizer: Tokenizer | None = None
+_labels: dict[str, str] = {}
 _is_loaded = False
 
 
 def load_model() -> None:
-    """Load the sentiment pipeline from the pre-exported ONNX model.
+    """Load the ONNX session, tokenizer and label map from MODEL_DIR.
 
-    Prefers /app/onnx_model (Docker image) and falls back to downloading
-    the ONNX model on the fly when running outside Docker (local dev).
     Called once at app startup via FastAPI lifespan.
     """
-    global _pipeline, _is_loaded
+    global _session, _tokenizer, _labels, _is_loaded
 
-    from optimum.onnxruntime import ORTModelForSequenceClassification
+    if not os.path.isdir(MODEL_DIR):
+        raise FileNotFoundError(
+            f"{MODEL_DIR} not found. Run `python scripts/export_onnx.py` first."
+        )
 
-    if os.path.exists(ONNX_MODEL_PATH):
-        model_path = ONNX_MODEL_PATH
-        export = False
-        logger.info("Loading pre-exported ONNX model from %s", model_path)
-    else:
-        # Local dev fallback — export on the fly (requires torch)
-        model_path = MODEL_NAME
-        export = True
-        logger.info("ONNX model not found locally, exporting from HuggingFace (dev mode)")
-
-    model = ORTModelForSequenceClassification.from_pretrained(model_path, export=export)
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-
-    _pipeline = pipeline(
-        "sentiment-analysis",
-        model=model,
-        tokenizer=tokenizer,
-        truncation=True,
-        max_length=512,
+    _tokenizer = Tokenizer.from_file(os.path.join(MODEL_DIR, "tokenizer.json"))
+    _tokenizer.enable_truncation(max_length=512)
+    _tokenizer.enable_padding()
+    _session = ort.InferenceSession(
+        os.path.join(MODEL_DIR, "model.onnx"), providers=["CPUExecutionProvider"]
     )
+    with open(os.path.join(MODEL_DIR, "config.json")) as f:
+        _labels = json.load(f)["id2label"]
     _is_loaded = True
-    logger.info("Model loaded successfully via ONNX Runtime.")
+    logger.info("Model loaded from %s via ONNX Runtime.", MODEL_DIR)
 
 
 def is_loaded() -> bool:
@@ -73,8 +65,20 @@ def predict_batch(texts: list[str]) -> list[dict]:
     Raises:
         RuntimeError: If the model has not been loaded yet.
     """
-    if _pipeline is None:
+    if _session is None or _tokenizer is None:
         raise RuntimeError("Model not loaded. Call load_model() first.")
 
-    results = _pipeline(texts, batch_size=len(texts))
-    return results
+    encodings = _tokenizer.encode_batch(texts)
+    inputs = {
+        "input_ids": np.array([e.ids for e in encodings], dtype=np.int64),
+        "attention_mask": np.array([e.attention_mask for e in encodings], dtype=np.int64),
+    }
+    logits = _session.run(None, inputs)[0]
+    logits = logits - logits.max(axis=1, keepdims=True)
+    probs = np.exp(logits)
+    probs /= probs.sum(axis=1, keepdims=True)
+    best = probs.argmax(axis=1)
+    return [
+        {"label": _labels[str(i)], "score": float(probs[row, i])}
+        for row, i in enumerate(best)
+    ]

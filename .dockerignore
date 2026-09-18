@@ -1,0 +1,8 @@
+.git
+.venv
+.pytest_cache
+__pycache__
+onnx_model
+benchmarks
+tests
+*.md

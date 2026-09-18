@@ -1,12 +1,13 @@
-version: "3.9"
-
 services:
   app:
     build: .
     ports:
       - "8000:8000"
     environment:
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=${REDIS_URL-redis://redis:6379}
+      - MAX_BATCH_SIZE=${MAX_BATCH_SIZE:-32}
+      - MAX_WAIT_MS=${MAX_WAIT_MS:-50}
+      - RATE_LIMIT=${RATE_LIMIT:-60/minute}
     depends_on:
       redis:
         condition: service_healthy

@@ -9,8 +9,9 @@ Architecture:
        and puts it on the queue, then awaits the future.
     2. A background coroutine (batching_worker) drains the queue:
        - Blocks until the first request arrives
-       - Accumulates more requests for up to MAX_WAIT_SECONDS (50ms)
-       - Caps the batch at MAX_BATCH_SIZE (32)
+       - Accumulates more requests for up to MAX_WAIT_SECONDS
+         (default 50ms, env MAX_WAIT_MS)
+       - Caps the batch at MAX_BATCH_SIZE (default 32, env MAX_BATCH_SIZE)
        - Offloads inference to a thread via run_in_executor
        - Resolves all futures with their results
 
@@ -20,6 +21,7 @@ interview.
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,8 +30,8 @@ from app.model import predict_batch
 logger = logging.getLogger(__name__)
 
 # --- Configuration ---
-MAX_BATCH_SIZE = 32
-MAX_WAIT_SECONDS = 0.05  # 50ms timeout window
+MAX_BATCH_SIZE = int(os.getenv("MAX_BATCH_SIZE", "32"))
+MAX_WAIT_SECONDS = float(os.getenv("MAX_WAIT_MS", "50")) / 1000  # accumulation window
 MAX_QUEUE_DEPTH = 500  # Overload protection threshold
 
 
@@ -96,8 +98,9 @@ async def batching_worker() -> None:
 
     Lifecycle:
         1. Wait (block) until the first request arrives on the queue.
-        2. Open a 50ms accumulation window — pull as many additional requests
-           as possible, up to MAX_BATCH_SIZE.
+        2. Open an accumulation window of MAX_WAIT_SECONDS (default 50ms,
+           env MAX_WAIT_MS) — pull as many additional requests as possible,
+           up to MAX_BATCH_SIZE (default 32, env MAX_BATCH_SIZE).
         3. When the window closes OR the batch is full, run inference on all
            collected texts via run_in_executor (thread pool).
         4. Resolve each request's future with its individual result.
@@ -107,7 +110,11 @@ async def batching_worker() -> None:
         If inference raises an exception, it is propagated to every future
         in the current batch, so each waiting HTTP handler gets a proper error.
     """
-    queue = get_queue()
+    global _queue
+    # Fresh queue per worker start: an asyncio.Queue binds to the loop that first
+    # uses it, so a stale one would break after a loop restart (tests, --reload)
+    _queue = queue = asyncio.Queue()
+    loop = asyncio.get_running_loop()
     logger.info(
         "Batching worker started (max_batch=%d, timeout=%.0fms, max_queue=%d)",
         MAX_BATCH_SIZE,
@@ -120,15 +127,19 @@ async def batching_worker() -> None:
         first: InferenceRequest = await queue.get()
         batch: list[InferenceRequest] = [first]
 
-        # Step 2: Accumulate more requests within the timeout window
+        # Step 2: Accumulate more requests until the deadline closes
+        deadline = loop.time() + MAX_WAIT_SECONDS
         while len(batch) < MAX_BATCH_SIZE:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
             try:
                 item: InferenceRequest = await asyncio.wait_for(
-                    queue.get(), timeout=MAX_WAIT_SECONDS
+                    queue.get(), timeout=remaining
                 )
                 batch.append(item)
             except asyncio.TimeoutError:
-                break  # Timeout hit — process what we have
+                break  # Deadline hit — process what we have
 
         # Step 3: Run batched inference in a thread (keeps event loop free)
         texts = [req.text for req in batch]

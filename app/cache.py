@@ -30,6 +30,9 @@ async def init_redis(url: str | None = None) -> None:
     global _redis
     if url is None:
         url = os.getenv("REDIS_URL", "redis://localhost:6379")
+    if not url:
+        logger.info("REDIS_URL empty — caching disabled")
+        return
     try:
         _redis = aioredis.from_url(url, encoding="utf-8", decode_responses=True)
         # Verify connection

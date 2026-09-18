@@ -1,71 +1,88 @@
 # ML Inference Server
 
-[![Live API on Render](https://img.shields.io/badge/Live_API-Test_Here-blue?style=for-the-badge)](https://ml-inference-server.onrender.com/docs)
-A production-grade ML model inference API with dynamic request batching,
-Redis semantic caching, and Prometheus observability.
+[![CI](https://github.com/Lohith248/ml-inference-server/actions/workflows/ci.yml/badge.svg)](https://github.com/Lohith248/ml-inference-server/actions/workflows/ci.yml)
+
+A production-style ML inference API: FastAPI + a hand-rolled asyncio dynamic
+batching queue, an exact-match Redis cache, and Prometheus observability.
+Sentiment model (DistilBERT SST-2) served via ONNX Runtime on CPU.
 
 ## Architecture
 
+```
 Client → FastAPI (/predict)
            │
-           ├── Redis Cache (SHA-256 key) → HIT: return immediately
+           ├── Redis cache (exact-match, SHA-256 key) → HIT: return immediately
            │
-           └── MISS: asyncio.Queue → Batching Worker (50ms window, max 32)
+           └── MISS: asyncio.Queue → Batching worker (50ms window, max 32)
                                          │
-                                         └── DistilBERT inference (PyTorch)
+                                         └── ONNX Runtime inference (thread pool)
                                                   │
                                                   └── Redis SET + return
+```
 
-## Enhancements Over Spec
+- **Dynamic batching**: requests arriving within a 50ms window are run as one
+  batch. The window is a true deadline measured from the first request.
+- **Overload protection**: HTTP 503 when the queue exceeds 500 items.
+- **Rate limiting**: 60 req/min per IP by default (`RATE_LIMIT=off` disables).
+- **Observability**: Prometheus metrics at `/metrics`, JSON summary at
+  `/metrics/summary`, structured JSON logs with request IDs.
 
-- **Rate limiting**: 60 requests per minute per IP using `slowapi`.
-- **Structured logging**: JSON logs with `structlog`, embedding timestamp, request ID, latency, and batch metrics.
-- **Request IDs**: Middleware that generates a UUID per request and adds `X-Request-ID` to the response headers.
-- **Metrics Summary**: A `/metrics/summary` endpoint returning a JSON summary of cache hit rate, average batch size, and latency.
-- **Graceful Overload Handling**: Rejects requests with HTTP 503 if the batching queue depth exceeds 500.
+## Benchmark (measured, single-node CPU)
 
-## Performance
+Reproduce with `bash benchmarks/run.sh` after `docker compose up`. Full method
+and hardware in [`benchmarks/results.md`](benchmarks/results.md).
 
-Run `docker-compose up --build` then `locust -f tests/locustfile.py --headless -u 100 -r 10 -t 60s --host http://localhost:8000` to reproduce.
+| Mode | Throughput | P50 | P99 | Failures |
+|------|-----------:|----:|----:|----------|
+| Naive (no batching) | 18 req/s | 4500ms | 10000ms | 3.5% (503s) |
+| Dynamic batching (max 32) | 37 req/s | 2300ms | 5200ms | 0% |
+| Batching + Redis cache (hits) | 653 req/s | 130ms | 210ms | 0% |
 
-| Mode                      | Throughput   | P99 Latency |
-|---------------------------|-------------|-------------|
-| Naive (no batching)       | ~150 req/s  | ~210ms      |
-| Dynamic batching          | ~720 req/s  | ~85ms       |
-| Batching + Redis cache    | ~2100 req/s | ~8ms        |
-
-*(Note: Replace with actual Locust numbers after running.)*
+Honest caveats: one uvicorn worker, CPU inference, and the Locust client runs
+on the same machine as the server (it competes for CPU). The cache mode sends
+only the 5 warm-up texts, so every request is a cache hit. The cache is
+exact-match on input text — not semantic similarity.
 
 ## Setup
 
 ```bash
-docker-compose up --build
+docker compose up --build          # app :8000, redis :6379, prometheus :9090
 ```
+
+Local dev without Docker:
+
+```bash
+python -m venv .venv
+.venv/Scripts/pip install -r requirements-build.txt -r requirements.txt -r requirements-dev.txt
+.venv/Scripts/python scripts/export_onnx.py     # one-time: exports DistilBERT to onnx_model/
+REDIS_URL= .venv/Scripts/uvicorn app.main:app --reload
+```
+
+## Configuration
+
+| Env var | Default | Notes |
+|---------|---------|-------|
+| `REDIS_URL` | `redis://localhost:6379` | Empty string disables caching |
+| `MAX_BATCH_SIZE` | `32` | `1` gives naive per-request serving |
+| `MAX_WAIT_MS` | `50` | Batching window |
+| `RATE_LIMIT` | `60/minute` | `off` for load tests |
+| `CACHE_TTL` | `3600` | Cache entry TTL (seconds) |
 
 ## API
 
-### Predict
-`POST /predict`
-Body: `{ "text": "Your input string" }`
-Response: `{ "text": "Your input string", "label": "POSITIVE", "score": 0.999, "cached": false, "batch_size": 8 }`
+`POST /predict` — `{"text": "..."}` →
+`{"text": "...", "label": "POSITIVE", "score": 0.999, "cached": false, "batch_size": 8}`
 
-### Health
-`GET /health`
-Returns system status including model load state, Redis connection status, and current queue depth.
+`GET /health` — model load state, Redis connection, queue depth.
+`GET /metrics/summary` — cache hit rate, average batch size, p50/p99 latency.
+`GET /metrics` — raw Prometheus metrics.
 
-### Metrics
-`GET /metrics/summary`
-Returns high-level JSON summary.
-
-`GET /metrics`
-Returns raw Prometheus metrics.
-
-## Load Test
+## Load test
 
 ```bash
-locust -f tests/locustfile.py --headless -u 100 -r 10 -t 60s --host http://localhost:8000
+pip install -r requirements-dev.txt
+locust -f tests/locustfile.py --headless -u 100 -r 20 -t 60s --host http://localhost:8000
 ```
 
-## Resume Bullet
-
-"Engineered a concurrent ML inference API (FastAPI, asyncio, PyTorch, Redis) with a hand-rolled dynamic batching queue (50ms timeout window, max batch size 32) and SHA-256-keyed Redis semantic cache — achieving ~720 req/s sustained throughput, a 4.8× improvement over naive per-request serving, verified via Locust load testing."
+`BENCH_MODE` controls the workload: `miss` (unique texts → measures batching),
+`hit` (5 fixed texts → measures the cache), or `mixed` (default).

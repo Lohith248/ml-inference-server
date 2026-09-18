@@ -1,5 +1,6 @@
 import asyncio
 import collections
+import os
 import statistics
 import time
 import uuid
@@ -34,8 +35,9 @@ structlog.configure(
 )
 logger = structlog.get_logger(__name__)
 
-# Setup rate limiting (60 requests per minute per IP)
-limiter = Limiter(key_func=get_remote_address)
+# Setup rate limiting (default 60/minute per IP, env RATE_LIMIT, "off" disables)
+RATE_LIMIT = os.getenv("RATE_LIMIT", "60/minute")
+limiter = Limiter(key_func=get_remote_address, enabled=RATE_LIMIT != "off")
 
 # Small rolling window to calculate approximate P50/P99 latency in-memory
 _recent_latencies = collections.deque(maxlen=1000)
@@ -124,7 +126,7 @@ async def metrics_summary():
 
 
 @app.post("/predict", response_model=PredictResponse)
-@limiter.limit("60/minute")
+@limiter.limit(RATE_LIMIT if RATE_LIMIT != "off" else "1000000/minute")
 async def predict(request: Request, body: PredictRequest):
     start = time.perf_counter()
     text = body.text
