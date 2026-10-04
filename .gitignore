@@ -1,5 +1,6 @@
 __pycache__/
 .venv/
+.venv-ci/
 .pytest_cache/
 onnx_model/
 benchmarks/results/

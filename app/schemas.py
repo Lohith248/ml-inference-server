@@ -1,6 +1,6 @@
 """Pydantic request/response models for the inference API."""
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class PredictRequest(BaseModel):
@@ -34,6 +34,8 @@ class PredictResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     """Response body for the /health endpoint."""
+
+    model_config = ConfigDict(protected_namespaces=())
 
     status: str
     model_loaded: bool
