@@ -2,9 +2,13 @@
 
 [![CI](https://github.com/Lohith248/ml-inference-server/actions/workflows/ci.yml/badge.svg)](https://github.com/Lohith248/ml-inference-server/actions/workflows/ci.yml)
 
-A production-style ML inference API: FastAPI + a hand-rolled asyncio dynamic
-batching queue, an exact-match Redis cache, and Prometheus observability.
-Sentiment model (DistilBERT SST-2) served via ONNX Runtime on CPU.
+A FastAPI service that serves a DistilBERT sentiment model (SST-2) with ONNX
+Runtime on CPU. It adds a hand-rolled asyncio batching queue, an exact-match
+Redis cache, and Prometheus metrics.
+
+On one CPU node, batching doubles throughput (18 → 37 req/s) and removes the
+503 overload errors. Cache hits are served at 653 req/s. Numbers and method are
+in [Benchmark](#benchmark-measured-single-node-cpu).
 
 ## Architecture
 
@@ -29,8 +33,9 @@ Client → FastAPI (/predict)
 
 ## Benchmark (measured, single-node CPU)
 
+Locust, 100 users, 60s per mode, on an AMD Ryzen 7 5800H with 1 uvicorn worker.
 Reproduce with `bash benchmarks/run.sh` after `docker compose up`. Full method
-and hardware in [`benchmarks/results.md`](benchmarks/results.md).
+in [`benchmarks/results.md`](benchmarks/results.md).
 
 | Mode | Throughput | P50 | P99 | Failures |
 |------|-----------:|----:|----:|----------|
@@ -38,7 +43,7 @@ and hardware in [`benchmarks/results.md`](benchmarks/results.md).
 | Dynamic batching (max 32) | 37 req/s | 2300ms | 5200ms | 0% |
 | Batching + Redis cache (hits) | 653 req/s | 130ms | 210ms | 0% |
 
-Honest caveats: one uvicorn worker, CPU inference, and the Locust client runs
+Caveats: one uvicorn worker, CPU inference, and the Locust client runs
 on the same machine as the server (it competes for CPU). The cache mode sends
 only the 5 warm-up texts, so every request is a cache hit. The cache is
 exact-match on input text — not semantic similarity.
@@ -53,10 +58,22 @@ Local dev without Docker:
 
 ```bash
 python -m venv .venv
-.venv/Scripts/pip install -r requirements-build.txt -r requirements.txt -r requirements-dev.txt
-.venv/Scripts/python scripts/export_onnx.py     # one-time: exports DistilBERT to onnx_model/
-REDIS_URL= .venv/Scripts/uvicorn app.main:app --reload
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements-build.txt -r requirements.txt -r requirements-dev.txt
+python scripts/export_onnx.py      # one-time: exports DistilBERT to onnx_model/
+REDIS_URL= uvicorn app.main:app --reload   # empty REDIS_URL runs without the cache
 ```
+
+## Tests
+
+```bash
+pytest -q
+```
+
+Four integration tests cover health, prediction, a cache hit on a repeated
+input, and concurrent requests being batched together. The cache test needs
+Redis on `localhost:6379` and is skipped otherwise. CI (GitHub Actions) runs
+the tests against a Redis 7 service and builds the Docker image on every push.
 
 ## Configuration
 

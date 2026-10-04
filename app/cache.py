@@ -46,7 +46,7 @@ async def init_redis(url: str | None = None) -> None:
 async def close_redis() -> None:
     """Close the Redis connection gracefully."""
     if _redis:
-        await _redis.close()
+        await _redis.aclose()
         logger.info("Redis connection closed.")
 
 
